@@ -2,7 +2,7 @@
 // @id              taskbar-bch-lonestrike
 // @name            BCH Solo Block Watch - LoneStrike Cash
 // @description     Shows LoneStrike Cash pool hashrate and online workers and highlights new blocks
-// @version         1.0.0
+// @version         1.1.0
 // @author          David Kiefner
 // @github          https://github.com/n0niz
 // @include         explorer.exe
@@ -14,8 +14,10 @@
 // ==WindhawkModReadme==
 /*
 # LoneStrike Cash
-Set the dashboard URL including its port. The mod reads /metrics directly
-every 30 seconds. Click to open the dashboard. No password or wallet required.
+Set the dashboard URL including its port. Enable Settings → Privacy → Device API
+in LoneStrike Cash. Copy only its read-only device key into Windhawk.
+The mod sends it in the X-Device-Key header to /api/device. Use a trusted LAN
+or HTTPS. Windhawk settings store the key in plain text. Click to open the dashboard.
 Use only your own trusted pool. All numbers are pool-wide.
 The first valid reading establishes a baseline. A higher block count turns
 the text gold for 30 minutes. Check the dashboard for confirmation and payout.
@@ -29,6 +31,9 @@ unloaded may cause missed alerts. A missing feed shows an error.
 - PoolUrl: "http://umbrel.local:3023"
   $name: LoneStrike Cash dashboard URL
   $description: Include the port. A trailing slash is fine.
+- DeviceKey: ""
+  $name: LoneStrike read-only device key
+  $description: Settings → Privacy → Device API in LoneStrike Cash. Stored as plain text. Never enter your password.
 - RefreshSeconds: 30
   $name: Refresh interval in seconds (15 to 600)
 - AlertMinutes: 30
@@ -134,6 +139,7 @@ enum class OverlayMode { Child, Topmost };
 enum class BrandMarkKind { None, Mark, Logo };
 
 struct Settings {
+    std::wstring deviceKey;
     int refreshSeconds = 30;
     int alertMinutes = 30;
     OverlayMode overlayMode = OverlayMode::Child;
@@ -266,7 +272,7 @@ struct HInternetDeleter {
 };
 using UniqueHInternet = std::unique_ptr<void, HInternetDeleter>;
 
-static bool HttpGet(const std::wstring& url,
+static bool HttpGet(const std::wstring& url, const std::wstring& key,
                     std::string* body,
                     std::wstring* error) {
     URL_COMPONENTS components{};
@@ -324,7 +330,8 @@ static bool HttpGet(const std::wstring& url,
         *error = L"request error";
         return false;
     }
-    if (!WinHttpSendRequest(request.get(), L"Accept: text/plain\r\n",
+    std::wstring headers = L"Accept: application/json\r\nX-Device-Key: " + key + L"\r\n";
+    if (!WinHttpSendRequest(request.get(), headers.c_str(),
                             (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(request.get(), nullptr)) {
         *error = L"offline?";
@@ -336,6 +343,11 @@ static bool HttpGet(const std::wstring& url,
     WinHttpQueryHeaders(
         request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
         WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, nullptr);
+    if (statusCode == 401 || statusCode == 403 || statusCode == 302) {
+        *error = statusCode == 401 ? L"Check device key" :
+                 statusCode == 403 ? L"Enable Device API" : L"Redirect · Check pool URL";
+        return false;
+    }
     if (statusCode != 200) {
         wchar_t buffer[32];
         swprintf_s(buffer, L"HTTP %u", statusCode);
@@ -378,30 +390,304 @@ struct Metrics {
     double rate = -1, workers = -1, blocks = -1, connected = 1;
 };
 
-static bool ParseMetrics(const std::string& body, Metrics& m) {
-    std::istringstream input(body);
-    std::string line;
-    while (std::getline(input, line)) {
-        if (line.empty() || line[0] == '#') continue;
-        std::istringstream row(line);
-        row.imbue(std::locale::classic());
-        std::string key;
-        row >> key;
-        double* out = nullptr;
-        if (key == "solostrike_hashrate_hps") out = &m.rate;
-        else if (key == "solostrike_workers_online") out = &m.workers;
-        else if (key == "solostrike_blocks_found") out = &m.blocks;
-        else if (key == "solostrike_node_connected") out = &m.connected;
-        else continue;
-        std::string extra;
-        if (!(row >> *out) || !std::isfinite(*out) || *out < 0 || row >> extra)
+namespace mjson {
+
+struct Value;
+using Object = std::map<std::string, Value>;
+using Array = std::vector<Value>;
+
+struct Value {
+    enum class Type { Null, Bool, Number, String, Object, Array };
+
+    Type type = Type::Null;
+    bool boolean = false;
+    double number = 0.0;
+    std::string string;
+    std::shared_ptr<Object> object;
+    std::shared_ptr<Array> array;
+};
+
+class Parser {
+   public:
+    // By value on purpose: a reference member would dangle if a caller ever
+    // constructed the parser from a temporary.
+    explicit Parser(std::string text) : m_text(std::move(text)) {}
+
+    bool Parse(Value* out) {
+        SkipWhitespace();
+        if (!ParseValue(out)) {
             return false;
+        }
+        SkipWhitespace();
+        return m_pos == m_text.size();
     }
-    auto count = [](double v) {
-        return v >= 0 && v <= INT_MAX && std::floor(v) == v;
+
+   private:
+    void SkipWhitespace() {
+        while (m_pos < m_text.size() &&
+               (m_text[m_pos] == ' ' || m_text[m_pos] == '\t' ||
+                m_text[m_pos] == '\r' || m_text[m_pos] == '\n')) {
+            m_pos++;
+        }
+    }
+
+    bool Literal(const char* literal) {
+        size_t length = strlen(literal);
+        if (m_text.compare(m_pos, length, literal) != 0) {
+            return false;
+        }
+        m_pos += length;
+        return true;
+    }
+
+    bool ParseString(std::string* out) {
+        if (m_pos >= m_text.size() || m_text[m_pos] != '"') {
+            return false;
+        }
+        m_pos++;
+        out->clear();
+        while (m_pos < m_text.size()) {
+            char c = m_text[m_pos++];
+            if (c == '"') {
+                return true;
+            }
+            if (c != '\\') {
+                out->push_back(c);
+                continue;
+            }
+            if (m_pos >= m_text.size()) {
+                return false;
+            }
+            char escape = m_text[m_pos++];
+            switch (escape) {
+                case '"':
+                    out->push_back('"');
+                    break;
+                case '\\':
+                    out->push_back('\\');
+                    break;
+                case '/':
+                    out->push_back('/');
+                    break;
+                case 'b':
+                    out->push_back('\b');
+                    break;
+                case 'f':
+                    out->push_back('\f');
+                    break;
+                case 'n':
+                    out->push_back('\n');
+                    break;
+                case 'r':
+                    out->push_back('\r');
+                    break;
+                case 't':
+                    out->push_back('\t');
+                    break;
+                case 'u': {
+                    if (m_pos + 4 > m_text.size()) {
+                        return false;
+                    }
+                    unsigned int code = 0;
+                    for (int i = 0; i < 4; i++) {
+                        char h = m_text[m_pos + i];
+                        code <<= 4;
+                        if (h >= '0' && h <= '9') {
+                            code |= (unsigned)(h - '0');
+                        } else if (h >= 'a' && h <= 'f') {
+                            code |= (unsigned)(h - 'a' + 10);
+                        } else if (h >= 'A' && h <= 'F') {
+                            code |= (unsigned)(h - 'A' + 10);
+                        } else {
+                            return false;
+                        }
+                    }
+                    m_pos += 4;
+                    // Encode as UTF-8; surrogate pairs are not needed for the
+                    // numeric payloads this mod reads.
+                    if (code < 0x80) {
+                        out->push_back((char)code);
+                    } else if (code < 0x800) {
+                        out->push_back((char)(0xC0 | (code >> 6)));
+                        out->push_back((char)(0x80 | (code & 0x3F)));
+                    } else {
+                        out->push_back((char)(0xE0 | (code >> 12)));
+                        out->push_back((char)(0x80 | ((code >> 6) & 0x3F)));
+                        out->push_back((char)(0x80 | (code & 0x3F)));
+                    }
+                    break;
+                }
+                default:
+                    return false;
+            }
+        }
+        return false;
+    }
+
+    bool ParseValue(Value* out, unsigned depth = 0) {
+        if (depth > 32) return false;
+        SkipWhitespace();
+        if (m_pos >= m_text.size()) {
+            return false;
+        }
+        char c = m_text[m_pos];
+        if (c == '{') {
+            m_pos++;
+            out->type = Value::Type::Object;
+            out->object = std::make_shared<Object>();
+            SkipWhitespace();
+            if (m_pos < m_text.size() && m_text[m_pos] == '}') {
+                m_pos++;
+                return true;
+            }
+            for (;;) {
+                SkipWhitespace();
+                std::string key;
+                if (!ParseString(&key)) {
+                    return false;
+                }
+                SkipWhitespace();
+                if (m_pos >= m_text.size() || m_text[m_pos] != ':') {
+                    return false;
+                }
+                m_pos++;
+                Value child;
+                if (!ParseValue(&child, depth + 1)) {
+                    return false;
+                }
+                (*out->object)[key] = std::move(child);
+                SkipWhitespace();
+                if (m_pos < m_text.size() && m_text[m_pos] == ',') {
+                    m_pos++;
+                    continue;
+                }
+                if (m_pos < m_text.size() && m_text[m_pos] == '}') {
+                    m_pos++;
+                    return true;
+                }
+                return false;
+            }
+        }
+        if (c == '[') {
+            m_pos++;
+            out->type = Value::Type::Array;
+            out->array = std::make_shared<Array>();
+            SkipWhitespace();
+            if (m_pos < m_text.size() && m_text[m_pos] == ']') {
+                m_pos++;
+                return true;
+            }
+            for (;;) {
+                Value child;
+                if (!ParseValue(&child, depth + 1)) {
+                    return false;
+                }
+                out->array->push_back(std::move(child));
+                SkipWhitespace();
+                if (m_pos < m_text.size() && m_text[m_pos] == ',') {
+                    m_pos++;
+                    continue;
+                }
+                if (m_pos < m_text.size() && m_text[m_pos] == ']') {
+                    m_pos++;
+                    return true;
+                }
+                return false;
+            }
+        }
+        if (c == '"') {
+            out->type = Value::Type::String;
+            return ParseString(&out->string);
+        }
+        if (Literal("true")) {
+            out->type = Value::Type::Bool;
+            out->boolean = true;
+            return true;
+        }
+        if (Literal("false")) {
+            out->type = Value::Type::Bool;
+            out->boolean = false;
+            return true;
+        }
+        if (Literal("null")) {
+            out->type = Value::Type::Null;
+            return true;
+        }
+
+        const char* start = m_text.c_str() + m_pos;
+        char* end = nullptr;
+        double parsed = strtod(start, &end);
+        if (end == start) {
+            return false;
+        }
+        m_pos += (size_t)(end - start);
+        out->type = Value::Type::Number;
+        out->number = parsed;
+        return true;
+    }
+
+    std::string m_text;
+    size_t m_pos = 0;
+};
+
+// Dot separated path. Array elements are addressed by index: a.b.0.c
+static const Value* Resolve(const Value& root, const std::string& path) {
+    const Value* current = &root;
+    size_t start = 0;
+    while (start <= path.size()) {
+        size_t dot = path.find('.', start);
+        std::string segment = path.substr(
+            start, dot == std::string::npos ? std::string::npos : dot - start);
+
+        if (segment.empty()) {
+            return nullptr;
+        }
+
+        if (current->type == Value::Type::Object && current->object) {
+            auto it = current->object->find(segment);
+            if (it == current->object->end()) {
+                return nullptr;
+            }
+            current = &it->second;
+        } else if (current->type == Value::Type::Array && current->array) {
+            char* end = nullptr;
+            unsigned long index = strtoul(segment.c_str(), &end, 10);
+            if (*end != '\0' || index >= current->array->size()) {
+                return nullptr;
+            }
+            current = &(*current->array)[index];
+        } else {
+            return nullptr;
+        }
+
+        if (dot == std::string::npos) {
+            return current;
+        }
+        start = dot + 1;
+    }
+    return nullptr;
+}
+
+}  // namespace mjson
+
+static bool ParseMetrics(const std::string& body, Metrics& m) {
+    mjson::Value root;
+    if (!mjson::Parser(body).Parse(&root)) return false;
+    auto read = [&](const char* path, double& out) {
+        auto p = mjson::Resolve(root, path);
+        if (!p || p->type != mjson::Value::Type::Number ||
+            !std::isfinite(p->number) || p->number < 0) return false;
+        out = p->number;
+        return true;
     };
-    return m.rate >= 0 && m.rate <= 1e33 && count(m.workers) &&
-           count(m.blocks) && (m.connected == 0 || m.connected == 1);
+    if (!read("pool.hashrate", m.rate) ||
+        !read("pool.workersOnline", m.workers) ||
+        !read("pool.blocksFound", m.blocks)) return false;
+    auto node = mjson::Resolve(root, "node.connected");
+    if (node && node->type == mjson::Value::Type::Bool)
+        m.connected = node->boolean ? 1 : 0;
+    return m.rate <= 1e33 && m.workers <= INT_MAX && m.blocks <= INT_MAX &&
+           std::floor(m.workers) == m.workers && std::floor(m.blocks) == m.blocks;
 }
 
 static std::wstring Rate(double h) {
@@ -455,9 +741,13 @@ static void FetchOnce() {
     std::wstring error;
     std::string body;
     if (settings.clickUrl.empty()) data.text = L"BCH · Set pool URL";
-    else if (!HttpGet(settings.clickUrl + L"/metrics", &body, &error))
+    else if (settings.deviceKey.empty()) data.text = L"BCH · Set device key";
+    else if (settings.deviceKey.size() != 64 ||
+             settings.deviceKey.find_first_not_of(L"0123456789abcdefABCDEF") != std::wstring::npos)
+        data.text = L"BCH · Check device key";
+    else if (!HttpGet(settings.clickUrl + L"/api/device", settings.deviceKey, &body, &error))
         data.text = L"BCH · " + error;
-    else if (!ParseMetrics(body, m)) data.text = L"BCH · Check /metrics";
+    else if (!ParseMetrics(body, m)) data.text = L"BCH · Check Device API";
     else data = watch.update(settings, m, GetTickCount64());
     std::lock_guard<std::mutex> lock(g_poolMutex);
     g_pool = data;
@@ -1219,6 +1509,7 @@ static void LoadSettings() {
 
     settings.refreshSeconds = std::clamp((int)Wh_GetIntSetting(L"RefreshSeconds"), 15, 600);
     settings.alertMinutes = std::clamp((int)Wh_GetIntSetting(L"AlertMinutes"), 1, 1440);
+    settings.deviceKey = GetStringSetting(L"DeviceKey");
     auto url = GetStringSetting(L"PoolUrl");
     while (!url.empty() && url.back() == L'/') url.pop_back();
     auto lower = ToLower(url);
