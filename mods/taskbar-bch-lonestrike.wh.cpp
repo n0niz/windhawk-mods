@@ -655,7 +655,6 @@ static void RedrawOverlay(Overlay* overlay, bool force = false) {
         data = g_pool;
     }
     std::wstring text = data.text;
-    std::wstring text = BuildDisplayText(settings, data);
     if (text.empty()) {
         text = L" ";
     }
